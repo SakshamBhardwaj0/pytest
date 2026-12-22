@@ -2121,6 +2121,68 @@ class TestOverlappingCollectionArguments:
             consecutive=True,
         )
 
+    def test_testpaths_with_norecursedirs(self, pytester: Pytester) -> None:
+        """Explicit testpaths still apply when recursion is disabled (#12605)."""
+        pytester.makeini(
+            """
+            [pytest]
+            testpaths = . plugins plugins/tests
+            norecursedirs = *
+            """
+        )
+        pytester.makepyfile(
+            test_root="def test_root(): pass",
+            **{
+                "plugins/test_plugin.py": "def test_plugin(): pass",
+                "plugins/tests/test_nested.py": "def test_nested(): pass",
+                "plugins/disabled/test_disabled.py": "def test_disabled(): pass",
+            },
+        )
+
+        items, _ = pytester.inline_genitems()
+        assert sorted(item.name for item in items) == [
+            "test_nested",
+            "test_plugin",
+            "test_root",
+        ]
+
+    @pytest.mark.parametrize("allow_recursion", [False, True])
+    def test_selection_below_norecursedirs(
+        self, pytester: Pytester, allow_recursion: bool
+    ) -> None:
+        pytester.makeini("[pytest]\nnorecursedirs = skip*")
+        if allow_recursion:
+            pytester.makeconftest(
+                """
+                seen = set()
+
+                def pytest_ignore_collect(collection_path):
+                    if collection_path.name == "skipped":
+                        assert collection_path not in seen
+                        seen.add(collection_path)
+                        return False
+                """
+            )
+        pytester.makepyfile(
+            **{
+                "pkg/__init__.py": "",
+                "pkg/skipped/test_sibling.py": "def test_sibling(): pass",
+                "pkg/skipped/sub/test_sub.py": """
+                    def test_selected(): pass
+                    def test_other(): pass
+                """,
+                "pkg/tests/test_public.py": "def test_public(): pass",
+            }
+        )
+
+        items, _ = pytester.inline_genitems(
+            "pkg/skipped/sub/test_sub.py::test_selected", "pkg", "pkg/tests"
+        )
+        expected = ["test_selected", "test_public"]
+        if allow_recursion:
+            expected.extend(["test_other", "test_sibling"])
+        assert sorted(item.name for item in items) == sorted(expected)
+
     def test_same_path_twice(self, pytester: Pytester) -> None:
         """Test that 'pytest a a' doesn't duplicate tests."""
         pytester.makepyfile(

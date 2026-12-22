@@ -622,6 +622,7 @@ class Session(nodes.Collector):
         self._initialpaths_with_parents: frozenset[Path] = frozenset()
         self._notfound: list[tuple[str, Sequence[nodes.Collector]]] = []
         self._initial_parts: list[CollectionArgument] = []
+        self._norecurse_paths: set[Path] = set()
         self._collection_cache: dict[nodes.Collector, CollectReport] = {}
         self.items: list[nodes.Item] = []
 
@@ -837,8 +838,34 @@ class Session(nodes.Collector):
             ]
 
             if not self.config.getoption("keepduplicates"):
-                # Normalize the collection arguments -- remove duplicates and overlaps.
-                self._initial_parts = normalize_collection_arguments(collection_args)
+                norecursedirs = self.config.getini("norecursedirs")
+
+                @functools.cache
+                def is_norecurse_dir(path: Path) -> bool:
+                    if not any(fnmatch_ex(pat, path) for pat in norecursedirs):
+                        return False
+                    if not path.is_dir():
+                        return False
+
+                    # A plugin can override norecursedirs. Consult the parent's
+                    # hooks once and skip the second check during traversal.
+                    self.config.pluginmanager._loadconftestmodules(
+                        path.parent,
+                        self.config.getoption("importmode"),
+                        self.config.rootpath,
+                        consider_namespace_packages=consider_namespace_packages,
+                    )
+                    initialpaths_with_parents.append(path)
+                    ihook = self.gethookproxy(path.parent)
+                    return bool(
+                        ihook.pytest_ignore_collect(
+                            collection_path=path, config=self.config
+                        )
+                    )
+
+                self._initial_parts, self._norecurse_paths = (
+                    normalize_collection_arguments(collection_args, is_norecurse_dir)
+                )
             else:
                 self._initial_parts = collection_args
 
@@ -878,6 +905,7 @@ class Session(nodes.Collector):
         finally:
             self._notfound = []
             self._initial_parts = []
+            self._norecurse_paths = set()
             self._collection_cache = {}
             hook.pytest_collection_finish(session=self)
 
@@ -1059,6 +1087,10 @@ class Session(nodes.Collector):
             rep, duplicate = self._collect_one_node(node, handle_dupes)
             if rep.passed:
                 for subnode in rep.result:
+                    # An explicit argument can make an otherwise excluded directory
+                    # visible to Session.collect. Don't also recurse into it here.
+                    if self._norecurse_paths and subnode.path in self._norecurse_paths:
+                        continue
                     yield from self.genitems(subnode)
             if not duplicate:
                 node.ihook.pytest_collectreport(report=rep)
@@ -1216,12 +1248,14 @@ def is_collection_argument_subsumed_by(
 
 def normalize_collection_arguments(
     collection_args: Sequence[CollectionArgument],
-) -> list[CollectionArgument]:
+    is_norecurse_dir: Callable[[Path], bool],
+) -> tuple[list[CollectionArgument], set[Path]]:
     """Normalize collection arguments to eliminate overlapping paths and parts.
 
     Detects when collection arguments overlap in either paths or parts and only
     keeps the shorter prefix, or the earliest argument if duplicate, preserving
-    order. The result is prefix-free.
+    order. If norecursedirs blocks recursion, keep arguments below the
+    excluded directory separately and return the paths to skip during descent.
     """
     # A quadratic algorithm is not acceptable since large inputs are possible.
     # So this uses an O(n*log(n)) algorithm which takes advantage of the
@@ -1233,10 +1267,22 @@ def normalize_collection_arguments(
         key=lambda arg: (arg.path, arg.parts, arg.parametrization or ""),
     )
     normalized: list[CollectionArgument] = []
-    last_kept = None
+    norecurse_paths: set[Path] = set()
+    # After keeping "a/ignored", "a" may still subsume "a/other" (#12605).
+    ancestors: list[CollectionArgument] = []
     for arg in collection_args_sorted:
-        if last_kept is None or not is_collection_argument_subsumed_by(arg, last_kept):
-            normalized.append(arg)
-            last_kept = arg
+        while ancestors and not is_collection_argument_subsumed_by(arg, ancestors[-1]):
+            ancestors.pop()
+        if ancestors:
+            path = ancestors[-1].path
+            for part in arg.path.relative_to(path).parts:
+                path = path / part
+                if is_norecurse_dir(path):
+                    norecurse_paths.add(path)
+                    break
+            else:
+                continue
+        normalized.append(arg)
+        ancestors.append(arg)
     normalized.sort(key=lambda arg: arg.original_index)
-    return normalized
+    return normalized, norecurse_paths

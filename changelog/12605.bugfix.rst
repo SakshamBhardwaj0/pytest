@@ -1,0 +1,2 @@
+Pytest now collects paths explicitly listed in :confval:`testpaths` or on the command line
+even when :confval:`norecursedirs` prevents reaching them from another listed directory.
