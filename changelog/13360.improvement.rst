@@ -1,0 +1,1 @@
+Rendering tracebacks for multiple failures in the same file is faster because pytest reuses the file's statement locations across reports.

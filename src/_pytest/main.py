@@ -26,6 +26,7 @@ import pluggy
 
 from _pytest import nodes
 import _pytest._code
+from _pytest._code.source import TracebackSourceCache
 from _pytest.config import Config
 from _pytest.config import directory_arg
 from _pytest.config import ExitCode
@@ -626,6 +627,7 @@ class Session(nodes.Collector):
         self.items: list[nodes.Item] = []
 
         self._bestrelpathcache: dict[Path, str] = _bestrelpath_cache(config.rootpath)
+        self._traceback_source_cache = TracebackSourceCache()
 
         self.config.pluginmanager.register(self, name="session")
 

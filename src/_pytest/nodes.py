@@ -548,6 +548,7 @@ class Node(abc.ABC, metaclass=NodeMeta):
             tbfilter=tbfilter,
             truncate_locals=truncate_locals,
             truncate_args=truncate_args,
+            _source_cache=self.session._traceback_source_cache,
         )
 
     def repr_failure(

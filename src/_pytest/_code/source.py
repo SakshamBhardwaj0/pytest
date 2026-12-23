@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Iterable
 from collections.abc import Iterator
 import inspect
@@ -125,7 +126,7 @@ class Source:
 #
 
 
-def findsource(obj) -> tuple[Source | None, int]:
+def _find_source_lines(obj) -> tuple[list[str] | None, int]:
     try:
         sourcelines, lineno = inspect.findsource(obj)
     except Exception:
@@ -143,10 +144,21 @@ def findsource(obj) -> tuple[Source | None, int]:
         if not sourcelines:
             return None, -1
         lineno = code.co_firstlineno - 1
+    return sourcelines, lineno
+
+
+def _source_from_lines(sourcelines: list[str]) -> Source:
     source = Source()
     source.lines = [line.rstrip() for line in sourcelines]
     source.raw_lines = sourcelines
-    return source, lineno
+    return source
+
+
+def findsource(obj) -> tuple[Source | None, int]:
+    lines, lineno = _find_source_lines(obj)
+    if lines is None:
+        return None, -1
+    return _source_from_lines(lines), lineno
 
 
 def getrawcode(obj: object, trycall: bool = True) -> types.CodeType:
@@ -208,7 +220,10 @@ def _statement_linenos(node: ast.AST) -> list[int]:
 
 
 def get_statement_startend2(lineno: int, node: ast.AST) -> tuple[int, int | None]:
-    values = _statement_linenos(node)
+    return _statement_bounds(lineno, _statement_linenos(node))
+
+
+def _statement_bounds(lineno: int, values: list[int]) -> tuple[int, int | None]:
     insert_index = bisect_right(values, lineno)
     if insert_index == 0:
         return 0, None
@@ -220,6 +235,53 @@ def get_statement_startend2(lineno: int, node: ast.AST) -> tuple[int, int | None
     return start, end
 
 
+def _parse_source(source: Source) -> ast.AST:
+    # Don't produce duplicate warnings when compiling source to find AST (#4260).
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(str(source), "source", "exec")
+
+
+class TracebackSourceCache:
+    """Reuse statement indexes across failures in the same test session."""
+
+    # Enough for a test module and a handful of shared helpers.
+    _MAX_ENTRIES = 8
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[int, tuple[Source, list[int]]] = OrderedDict()
+
+    def prune(self) -> None:
+        # A deep traceback can revisit any of its files. Only limit the
+        # working set between reports, keeping the most recent files.
+        while len(self._entries) > self._MAX_ENTRIES:
+            self._entries.popitem(last=False)
+
+    def getsource(self, code: types.CodeType, lineno: int) -> Source | None:
+        lines, _ = _find_source_lines(code)
+        if lines is None:
+            return None
+
+        start = code.co_firstlineno - 1
+        # inspect checks linecache for changes. A reload replaces the list,
+        # and Source.raw_lines keeps it alive so its id cannot be reused.
+        key = id(lines)
+        entry = self._entries.get(key)
+        if entry is None:
+            source = _source_from_lines(lines)
+            try:
+                values = _statement_linenos(_parse_source(source))
+            except SyntaxError:
+                return source[start : lineno + 1]
+            # Keep the index and discard the much larger AST.
+            self._entries[key] = source, values
+        else:
+            self._entries.move_to_end(key)
+            source, values = entry
+        end = _statement_end(source, *_statement_bounds(lineno, values))
+        return source[start:end]
+
+
 def getstatementrange_ast(
     lineno: int,
     source: Source,
@@ -227,14 +289,12 @@ def getstatementrange_ast(
     astnode: ast.AST | None = None,
 ) -> tuple[ast.AST, int, int]:
     if astnode is None:
-        content = str(source)
-        # See #4260:
-        # Don't produce duplicate warnings when compiling source to find AST.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            astnode = ast.parse(content, "source", "exec")
-
+        astnode = _parse_source(source)
     start, end = get_statement_startend2(lineno, astnode)
+    return astnode, start, _statement_end(source, start, end)
+
+
+def _statement_end(source: Source, start: int, end: int | None) -> int:
     # We need to correct the end:
     # - ast-parsing strips comments
     # - there might be empty lines
@@ -267,4 +327,4 @@ def getstatementrange_ast(
             end -= 1
         else:
             break
-    return astnode, start, end
+    return end

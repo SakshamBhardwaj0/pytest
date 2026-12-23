@@ -14,6 +14,7 @@ from _pytest._code import Code
 from _pytest._code import Frame
 from _pytest._code import getfslineno
 from _pytest._code import Source
+from _pytest._code.source import TracebackSourceCache
 from _pytest.pathlib import import_path
 import pytest
 
@@ -764,3 +765,42 @@ def test_statement_linenos_are_memoized_per_node() -> None:
     other = ast.parse("z = 3\n")
     assert _statement_linenos(other) == [0]
     assert _statement_linenos(node) is values
+
+
+def test_traceback_cache_refreshes_changed_source(tmp_path: Path) -> None:
+    """A new version at the same path can have different statement boundaries."""
+    path = tmp_path / "changing.py"
+    original = 'raise ValueError("first")'
+    path.write_text(original + "\npass\n", encoding="utf-8")
+    code = compile(original, str(path), "exec")
+    cache = TracebackSourceCache()
+    assert str(cache.getsource(code, 0)) == original
+
+    changed = 'raise ValueError(\n    "second"\n)'
+    path.write_text(changed + "\npass\n", encoding="utf-8")
+    assert str(cache.getsource(code, 0)) == changed
+
+    # When the file no longer parses, show just the failing line.
+    path.write_text("raise ValueError(\n", encoding="utf-8")
+    assert str(cache.getsource(code, 0)) == "raise ValueError("
+
+
+def test_traceback_cache_prunes_between_reports(tmp_path: Path) -> None:
+    """Keep every file during one traceback, then retain only recent ones."""
+    cache = TracebackSourceCache()
+    codes = []
+    for i in range(cache._MAX_ENTRIES + 1):
+        path = tmp_path / f"frame{i}.py"
+        path.write_text("pass\n", encoding="utf-8")
+        codes.append(compile("pass", str(path), "exec"))
+
+    with patch.object(ast, "parse", wraps=ast.parse) as parse:
+        for code in codes:
+            cache.getsource(code, 0)
+        cache.getsource(codes[0], 0)
+        assert parse.call_count == len(codes)
+        cache.prune()
+        cache.getsource(codes[0], 0)
+        assert parse.call_count == len(codes)
+        cache.getsource(codes[1], 0)
+        assert parse.call_count == len(codes) + 1

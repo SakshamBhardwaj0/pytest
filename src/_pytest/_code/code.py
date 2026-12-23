@@ -40,6 +40,7 @@ from _pytest._code.source import findsource
 from _pytest._code.source import getrawcode
 from _pytest._code.source import getstatementrange_ast
 from _pytest._code.source import Source
+from _pytest._code.source import TracebackSourceCache
 from _pytest._io import TerminalWriter
 from _pytest._io.saferepr import safeformat
 from _pytest._io.saferepr import saferepr
@@ -718,6 +719,8 @@ class ExceptionInfo(Generic[E]):
         truncate_locals: bool = True,
         truncate_args: bool = True,
         chain: bool = True,
+        *,
+        _source_cache: TracebackSourceCache | None = None,
     ) -> ReprExceptionInfo | ExceptionChainRepr:
         """Return str()able representation of this exception info.
 
@@ -780,8 +783,13 @@ class ExceptionInfo(Generic[E]):
             truncate_locals=truncate_locals,
             truncate_args=truncate_args,
             chain=chain,
+            source_cache=_source_cache,
         )
-        return fmt.repr_excinfo(self)
+        try:
+            return fmt.repr_excinfo(self)
+        finally:
+            if _source_cache is not None:
+                _source_cache.prune()
 
     def match(self, regexp: str | re.Pattern[str]) -> Literal[True]:
         """Check whether the regular expression `regexp` matches the string
@@ -902,6 +910,9 @@ class ExceptionInfoFormatter:
     truncate_locals: bool = True
     truncate_args: bool = True
     chain: bool = True
+    source_cache: TracebackSourceCache | None = dataclasses.field(
+        default=None, repr=False
+    )
 
     astcache: dict[str | Path, ast.AST] = dataclasses.field(
         default_factory=dict, init=False, repr=False
@@ -923,7 +934,10 @@ class ExceptionInfoFormatter:
         return 4 + (len(s) - len(s.lstrip()))
 
     def _getentrysource(self, entry: TracebackEntry) -> Source | None:
-        source = entry.getsource(self.astcache)
+        if self.source_cache is None:
+            source = entry.getsource(self.astcache)
+        else:
+            source = self.source_cache.getsource(entry.frame.code.raw, entry.lineno)
         if source is not None:
             source = source.deindent()
         return source

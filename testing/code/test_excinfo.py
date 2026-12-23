@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import ast
 import fnmatch
 import importlib
 import io
@@ -13,6 +14,7 @@ import textwrap
 from typing import Any
 from typing import cast
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import _pytest._code
 from _pytest._code.code import ExceptionChainRepr
@@ -422,6 +424,28 @@ def test_excinfo_no_sourcecode():
     # sys;exec(eval(sys.stdin.readline()))` (execnet bootstrap code)
     # instead of `???` like before. Is this OK?
     fnmatch.fnmatch(s, "  File '<string>':1 in <module>\n  *\n")
+
+
+def test_tracebacks_share_module_parse(pytester: Pytester) -> None:
+    """Separate failures in one module should only parse it once (#13360)."""
+    path = pytester.makepyfile(
+        """
+        def test_first():
+            raise ValueError("first")
+
+        def test_second():
+            raise ValueError("second")
+        """
+    )
+    module = path.read_text(encoding="utf-8").rstrip()
+    with patch.object(ast, "parse", wraps=ast.parse) as parse:
+        result = pytester.runpytest_inprocess()
+    result.assert_outcomes(failed=2)
+    result.stdout.fnmatch_lines(
+        ['*>*raise ValueError("first")', '*>*raise ValueError("second")']
+    )
+    # Ignore assertion rewriting and parsing individual source fragments.
+    assert sum(c.args[:1] == (module,) for c in parse.call_args_list) == 1
 
 
 def test_excinfo_no_python_sourcecode(tmp_path: Path) -> None:
